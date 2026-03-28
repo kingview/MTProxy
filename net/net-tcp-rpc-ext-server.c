@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
@@ -149,10 +150,160 @@ int tcp_rpcs_default_execute (connection_job_t c, int op, struct raw_message *ms
 
 static unsigned char ext_secret[16][16];
 static int ext_secret_cnt = 0;
+static char ext_secret_hash[16][72];
+
+struct ext_secret_connection {
+  connection_job_t c;
+  int generation;
+  char source_ip[64];
+  struct ext_secret_connection *next;
+};
+
+static struct ext_secret_connection *ext_secret_connections[16];
+
+static void build_ext_secret_hash (int secret_id) {
+  int i;
+  unsigned char digest[32];
+  char secret_hex[33];
+  for (i = 0; i < 16; i++) {
+    sprintf (secret_hex + i * 2, "%02x", ext_secret[secret_id][i]);
+  }
+  secret_hex[32] = 0;
+  sha256 ((unsigned char *) secret_hex, 32, digest);
+  memcpy (ext_secret_hash[secret_id], "sha256:", 7);
+  for (i = 0; i < 32; i++) {
+    sprintf (ext_secret_hash[secret_id] + 7 + i * 2, "%02x", digest[i]);
+  }
+  ext_secret_hash[secret_id][71] = 0;
+}
+
+static void append_json (char *buff, int buff_size, int *pos, const char *format, ...) {
+  va_list ap;
+  int written;
+  if (*pos >= buff_size) {
+    return;
+  }
+  va_start (ap, format);
+  written = vsnprintf (buff + *pos, buff_size - *pos, format, ap);
+  va_end (ap);
+  if (written < 0) {
+    return;
+  }
+  if (written >= buff_size - *pos) {
+    *pos = buff_size;
+  } else {
+    *pos += written;
+  }
+}
+
+static int ext_secret_ip_was_seen_before (struct ext_secret_connection *head, struct ext_secret_connection *entry) {
+  while (head != NULL && head != entry) {
+    if (!strcmp (head->source_ip, entry->source_ip)) {
+      return 1;
+    }
+    head = head->next;
+  }
+  return 0;
+}
 
 void tcp_rpcs_set_ext_secret (unsigned char secret[16]) {
   assert (ext_secret_cnt < 16);
-  memcpy (ext_secret[ext_secret_cnt ++], secret, 16);
+  memcpy (ext_secret[ext_secret_cnt], secret, 16);
+  build_ext_secret_hash (ext_secret_cnt);
+  ext_secret_cnt++;
+}
+
+void tcp_rpcs_track_ext_secret_connection (connection_job_t C, int secret_id) {
+  struct ext_secret_connection *entry;
+  if (secret_id < 0 || secret_id >= ext_secret_cnt) {
+    return;
+  }
+  if (TCP_RPC_DATA(C)->extra_int2 == secret_id + 1) {
+    return;
+  }
+
+  entry = calloc (1, sizeof (*entry));
+  assert (entry != NULL);
+  entry->c = C;
+  entry->generation = CONN_INFO(C)->generation;
+  snprintf (entry->source_ip, sizeof (entry->source_ip), "%s", show_remote_ip (C));
+  entry->next = ext_secret_connections[secret_id];
+  ext_secret_connections[secret_id] = entry;
+  TCP_RPC_DATA(C)->extra_int2 = secret_id + 1;
+}
+
+void tcp_rpcs_untrack_ext_secret_connection (connection_job_t C) {
+  struct ext_secret_connection **prev;
+  struct ext_secret_connection *entry;
+  int secret_id = TCP_RPC_DATA(C)->extra_int2 - 1;
+  if (secret_id < 0 || secret_id >= ext_secret_cnt) {
+    return;
+  }
+
+  prev = &ext_secret_connections[secret_id];
+  entry = *prev;
+  while (entry != NULL) {
+    if (entry->c == C || entry->generation == CONN_INFO(C)->generation) {
+      *prev = entry->next;
+      free (entry);
+      break;
+    }
+    prev = &entry->next;
+    entry = entry->next;
+  }
+
+  TCP_RPC_DATA(C)->extra_int2 = 0;
+}
+
+int tcp_rpcs_prepare_ext_secret_json (char *buff, int buff_size) {
+  int i;
+  long long generated_at_epoch_millis = (long long) time (0) * 1000;
+  int pos = 0;
+  append_json (buff, buff_size, &pos, "{\"version\":1,\"generated_at_epoch_millis\":%lld,\"secrets\":[", generated_at_epoch_millis);
+  for (i = 0; i < ext_secret_cnt; i++) {
+    struct ext_secret_connection *entry;
+    int active_connections = 0;
+    int active_source_ip_count = 0;
+    int first_ip = 1;
+
+    if (i > 0) {
+      append_json (buff, buff_size, &pos, ",");
+    }
+
+    for (entry = ext_secret_connections[i]; entry != NULL; entry = entry->next) {
+      active_connections++;
+      if (!ext_secret_ip_was_seen_before (ext_secret_connections[i], entry)) {
+        active_source_ip_count++;
+      }
+    }
+
+    append_json (
+      buff,
+      buff_size,
+      &pos,
+      "{\"secret_hash\":\"%s\",\"active_connections\":%d,\"active_source_ip_count\":%d,\"active_source_ips\":[",
+      ext_secret_hash[i],
+      active_connections,
+      active_source_ip_count
+    );
+
+    for (entry = ext_secret_connections[i]; entry != NULL; entry = entry->next) {
+      if (ext_secret_ip_was_seen_before (ext_secret_connections[i], entry)) {
+        continue;
+      }
+      append_json (buff, buff_size, &pos, "%s\"%s\"", first_ip ? "" : ",", entry->source_ip);
+      first_ip = 0;
+    }
+
+    append_json (buff, buff_size, &pos, "],\"bytes_in\":0,\"bytes_out\":0}");
+  }
+  append_json (buff, buff_size, &pos, "]}\n");
+
+  if (pos >= buff_size) {
+    buff[buff_size - 1] = 0;
+    return buff_size - 1;
+  }
+  return pos;
 }
 
 static int allow_only_tls;
@@ -1165,6 +1316,7 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         if (!is_allowed_timestamp (timestamp)) {
           RETURN_TLS_ERROR(info);
         }
+        tcp_rpcs_track_ext_secret_connection (C, secret_id);
 
         int pos = 76;
         int cipher_suites_length = read_length (client_hello, &pos);
@@ -1334,6 +1486,7 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
 
           int target = *(short *)(random_header + 60);
           D->extra_int4 = target;
+          tcp_rpcs_track_ext_secret_connection (C, secret_id);
           vkprintf (1, "tcp opportunistic encryption mode detected, tag = %08x, target=%d\n", tag, target);
           ok = 1;
           break;

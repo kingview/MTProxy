@@ -38,6 +38,7 @@
 #include "kprintf.h"
 #include "precise-time.h"
 #include "net/net-connections.h"
+#include "net/net-tcp-rpc-ext-server.h"
 #include "net/net-tcp-rpc-server.h"
 #include "net/net-tcp-connections.h"
 #include "net/net-thread.h"
@@ -478,6 +479,7 @@ int tcp_rpcs_alarm (connection_job_t C) {
 }
 
 int tcp_rpcs_close_connection (connection_job_t C, int who) {
+  tcp_rpcs_untrack_ext_secret_connection (C);
   if (TCP_RPCS_FUNC(C)->rpc_close) {
     notification_event_insert_tcp_conn_close (C);
   }
