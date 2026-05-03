@@ -43,6 +43,7 @@
 #include "common/resolver.h"
 #include "common/rpc-const.h"
 #include "common/sha256.h"
+#include "net/mtproxy-secret-registry.h"
 #include "net/net-connections.h"
 #include "net/net-crypto-aes.h"
 #include "net/net-events.h"
@@ -148,34 +149,22 @@ int tcp_proxy_pass_write_packet (connection_job_t C, struct raw_message *raw) {
 
 int tcp_rpcs_default_execute (connection_job_t c, int op, struct raw_message *msg);
 
-static unsigned char ext_secret[16][16];
-static int ext_secret_cnt = 0;
-static char ext_secret_hash[16][72];
+static struct mtproxy_secret_registry ext_static_secrets;
+static struct mtproxy_secret_registry ext_file_secrets;
+static struct mtproxy_secret_registry ext_secrets;
+static int ext_secrets_initialized;
+static char *ext_secrets_file_path;
 
 struct ext_secret_connection {
   connection_job_t c;
+  int fd;
   int generation;
+  char secret_hash[MTPROXY_EXT_SECRET_HASH_SIZE];
   char source_ip[64];
   struct ext_secret_connection *next;
 };
 
-static struct ext_secret_connection *ext_secret_connections[16];
-
-static void build_ext_secret_hash (int secret_id) {
-  int i;
-  unsigned char digest[32];
-  char secret_hex[33];
-  for (i = 0; i < 16; i++) {
-    sprintf (secret_hex + i * 2, "%02x", ext_secret[secret_id][i]);
-  }
-  secret_hex[32] = 0;
-  sha256 ((unsigned char *) secret_hex, 32, digest);
-  memcpy (ext_secret_hash[secret_id], "sha256:", 7);
-  for (i = 0; i < 32; i++) {
-    sprintf (ext_secret_hash[secret_id] + 7 + i * 2, "%02x", digest[i]);
-  }
-  ext_secret_hash[secret_id][71] = 0;
-}
+static struct ext_secret_connection *ext_secret_connections;
 
 static void append_json (char *buff, int buff_size, int *pos, const char *format, ...) {
   va_list ap;
@@ -198,7 +187,7 @@ static void append_json (char *buff, int buff_size, int *pos, const char *format
 
 static int ext_secret_ip_was_seen_before (struct ext_secret_connection *head, struct ext_secret_connection *entry) {
   while (head != NULL && head != entry) {
-    if (!strcmp (head->source_ip, entry->source_ip)) {
+    if (!strcmp (head->secret_hash, entry->secret_hash) && !strcmp (head->source_ip, entry->source_ip)) {
       return 1;
     }
     head = head->next;
@@ -206,44 +195,165 @@ static int ext_secret_ip_was_seen_before (struct ext_secret_connection *head, st
   return 0;
 }
 
-void tcp_rpcs_set_ext_secret (unsigned char secret[16]) {
-  assert (ext_secret_cnt < 16);
-  memcpy (ext_secret[ext_secret_cnt], secret, 16);
-  build_ext_secret_hash (ext_secret_cnt);
-  ext_secret_cnt++;
+static void ensure_ext_secrets_initialized (void) {
+  if (!ext_secrets_initialized) {
+    mtproxy_secret_registry_init (&ext_static_secrets);
+    mtproxy_secret_registry_init (&ext_file_secrets);
+    mtproxy_secret_registry_init (&ext_secrets);
+    ext_secrets_initialized = 1;
+  }
+}
+
+static int compose_ext_secrets (struct mtproxy_secret_registry *composed, const struct mtproxy_secret_registry *static_secrets, const struct mtproxy_secret_registry *file_secrets, char *err, int err_size) {
+  int i;
+  mtproxy_secret_registry_init (composed);
+  for (i = 0; i < static_secrets->count; i++) {
+    if (mtproxy_secret_registry_add (composed, static_secrets->secrets[i].secret, err, err_size) < 0) {
+      return -1;
+    }
+  }
+  for (i = 0; i < file_secrets->count; i++) {
+    if (mtproxy_secret_registry_add (composed, file_secrets->secrets[i].secret, err, err_size) < 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static void close_connections_removed_from_registry (const struct mtproxy_secret_registry *new_registry) {
+  struct ext_secret_connection *entry = ext_secret_connections;
+  while (entry != NULL) {
+    struct ext_secret_connection *next = entry->next;
+    if (mtproxy_secret_registry_find_hash (new_registry, entry->secret_hash) < 0) {
+      connection_job_t C = connection_get_by_fd_generation (entry->fd, entry->generation);
+      if (C != NULL) {
+        fail_connection (C, -500);
+        job_decref (JOB_REF_PASS (C));
+      }
+    }
+    entry = next;
+  }
+}
+
+static void replace_ext_secrets (struct mtproxy_secret_registry *new_registry, int close_removed_connections) {
+  if (close_removed_connections) {
+    close_connections_removed_from_registry (new_registry);
+  }
+  mtproxy_secret_registry_clear (&ext_secrets);
+  ext_secrets = *new_registry;
+  mtproxy_secret_registry_init (new_registry);
+}
+
+int tcp_rpcs_set_ext_secret (unsigned char secret[16]) {
+  char err[256];
+  struct mtproxy_secret_registry next_static;
+  struct mtproxy_secret_registry next_active;
+  ensure_ext_secrets_initialized ();
+
+  if (mtproxy_secret_registry_copy (&next_static, &ext_static_secrets, err, sizeof (err)) < 0) {
+    kprintf ("failed to copy mtproto secrets: %s\n", err);
+    return -1;
+  }
+  mtproxy_secret_registry_init (&next_active);
+  if (mtproxy_secret_registry_add (&next_static, secret, err, sizeof (err)) < 0) {
+    kprintf ("failed to register mtproto secret: %s\n", err);
+    mtproxy_secret_registry_clear (&next_static);
+    return -1;
+  }
+  if (compose_ext_secrets (&next_active, &next_static, &ext_file_secrets, err, sizeof (err)) < 0) {
+    kprintf ("failed to compose mtproto secrets: %s\n", err);
+    mtproxy_secret_registry_clear (&next_static);
+    mtproxy_secret_registry_clear (&next_active);
+    return -1;
+  }
+
+  mtproxy_secret_registry_clear (&ext_static_secrets);
+  ext_static_secrets = next_static;
+  mtproxy_secret_registry_init (&next_static);
+  replace_ext_secrets (&next_active, 0);
+  return mtproxy_secret_registry_find (&ext_secrets, secret);
+}
+
+int tcp_rpcs_set_ext_secrets_file (const char *path, char *err, int err_size) {
+  struct mtproxy_secret_registry next_file;
+  struct mtproxy_secret_registry next_active;
+  char *next_path;
+  ensure_ext_secrets_initialized ();
+  mtproxy_secret_registry_init (&next_file);
+  mtproxy_secret_registry_init (&next_active);
+
+  if (path == NULL || *path == 0) {
+    if (err != NULL && err_size > 0) {
+      snprintf (err, err_size, "secrets file path is empty");
+    }
+    return -1;
+  }
+
+  if (mtproxy_secret_registry_load_file (&next_file, path, err, err_size) < 0) {
+    return -1;
+  }
+  if (compose_ext_secrets (&next_active, &ext_static_secrets, &next_file, err, err_size) < 0) {
+    mtproxy_secret_registry_clear (&next_file);
+    mtproxy_secret_registry_clear (&next_active);
+    return -1;
+  }
+
+  next_path = strdup (path);
+  assert (next_path != NULL);
+  free (ext_secrets_file_path);
+  ext_secrets_file_path = next_path;
+  mtproxy_secret_registry_clear (&ext_file_secrets);
+  ext_file_secrets = next_file;
+  mtproxy_secret_registry_init (&next_file);
+  replace_ext_secrets (&next_active, 1);
+  return ext_secrets.count;
+}
+
+int tcp_rpcs_reload_ext_secrets_file (char *err, int err_size) {
+  ensure_ext_secrets_initialized ();
+  if (ext_secrets_file_path == NULL) {
+    return ext_secrets.count;
+  }
+  return tcp_rpcs_set_ext_secrets_file (ext_secrets_file_path, err, err_size);
+}
+
+int tcp_rpcs_get_ext_secret_count (void) {
+  ensure_ext_secrets_initialized ();
+  return ext_secrets.count;
 }
 
 void tcp_rpcs_track_ext_secret_connection (connection_job_t C, int secret_id) {
   struct ext_secret_connection *entry;
-  if (secret_id < 0 || secret_id >= ext_secret_cnt) {
+  if (secret_id < 0 || secret_id >= ext_secrets.count) {
     return;
   }
-  if (TCP_RPC_DATA(C)->extra_int2 == secret_id + 1) {
+  if (TCP_RPC_DATA(C)->extra_int2) {
     return;
   }
 
   entry = calloc (1, sizeof (*entry));
   assert (entry != NULL);
   entry->c = C;
+  entry->fd = CONN_INFO(C)->fd;
   entry->generation = CONN_INFO(C)->generation;
+  snprintf (entry->secret_hash, sizeof (entry->secret_hash), "%s", ext_secrets.secrets[secret_id].hash);
   snprintf (entry->source_ip, sizeof (entry->source_ip), "%s", show_remote_ip (C));
-  entry->next = ext_secret_connections[secret_id];
-  ext_secret_connections[secret_id] = entry;
-  TCP_RPC_DATA(C)->extra_int2 = secret_id + 1;
+  entry->next = ext_secret_connections;
+  ext_secret_connections = entry;
+  TCP_RPC_DATA(C)->extra_int2 = 1;
 }
 
 void tcp_rpcs_untrack_ext_secret_connection (connection_job_t C) {
   struct ext_secret_connection **prev;
   struct ext_secret_connection *entry;
-  int secret_id = TCP_RPC_DATA(C)->extra_int2 - 1;
-  if (secret_id < 0 || secret_id >= ext_secret_cnt) {
+  if (!TCP_RPC_DATA(C)->extra_int2) {
     return;
   }
 
-  prev = &ext_secret_connections[secret_id];
+  prev = &ext_secret_connections;
   entry = *prev;
   while (entry != NULL) {
-    if (entry->c == C || entry->generation == CONN_INFO(C)->generation) {
+    if (entry->c == C || (entry->fd == CONN_INFO(C)->fd && entry->generation == CONN_INFO(C)->generation)) {
       *prev = entry->next;
       free (entry);
       break;
@@ -259,8 +369,9 @@ int tcp_rpcs_prepare_ext_secret_json (char *buff, int buff_size) {
   int i;
   long long generated_at_epoch_millis = (long long) time (0) * 1000;
   int pos = 0;
+  ensure_ext_secrets_initialized ();
   append_json (buff, buff_size, &pos, "{\"version\":1,\"generated_at_epoch_millis\":%lld,\"secrets\":[", generated_at_epoch_millis);
-  for (i = 0; i < ext_secret_cnt; i++) {
+  for (i = 0; i < ext_secrets.count; i++) {
     struct ext_secret_connection *entry;
     int active_connections = 0;
     int active_source_ip_count = 0;
@@ -270,9 +381,12 @@ int tcp_rpcs_prepare_ext_secret_json (char *buff, int buff_size) {
       append_json (buff, buff_size, &pos, ",");
     }
 
-    for (entry = ext_secret_connections[i]; entry != NULL; entry = entry->next) {
+    for (entry = ext_secret_connections; entry != NULL; entry = entry->next) {
+      if (strcmp (entry->secret_hash, ext_secrets.secrets[i].hash)) {
+        continue;
+      }
       active_connections++;
-      if (!ext_secret_ip_was_seen_before (ext_secret_connections[i], entry)) {
+      if (!ext_secret_ip_was_seen_before (ext_secret_connections, entry)) {
         active_source_ip_count++;
       }
     }
@@ -282,13 +396,16 @@ int tcp_rpcs_prepare_ext_secret_json (char *buff, int buff_size) {
       buff_size,
       &pos,
       "{\"secret_hash\":\"%s\",\"active_connections\":%d,\"active_source_ip_count\":%d,\"active_source_ips\":[",
-      ext_secret_hash[i],
+      ext_secrets.secrets[i].hash,
       active_connections,
       active_source_ip_count
     );
 
-    for (entry = ext_secret_connections[i]; entry != NULL; entry = entry->next) {
-      if (ext_secret_ip_was_seen_before (ext_secret_connections[i], entry)) {
+    for (entry = ext_secret_connections; entry != NULL; entry = entry->next) {
+      if (strcmp (entry->secret_hash, ext_secrets.secrets[i].hash)) {
+        continue;
+      }
+      if (ext_secret_ip_was_seen_before (ext_secret_connections, entry)) {
         continue;
       }
       append_json (buff, buff_size, &pos, "%s\"%s\"", first_ip ? "" : ",", entry->source_ip);
@@ -1256,7 +1373,7 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         assert (rwm_fetch_lookup (&c->in, &packet_len, 4) == 4);
 
         c->left_tls_packet_length -= 64; // skip header length
-      } else if ((packet_len & 0xFFFFFF) == 0x010316 && (packet_len >> 24) >= 2 && ext_secret_cnt > 0 && allow_only_tls) {
+      } else if ((packet_len & 0xFFFFFF) == 0x010316 && (packet_len >> 24) >= 2 && ext_secrets.count > 0 && allow_only_tls) {
         unsigned char header[5];
         assert (rwm_fetch_lookup (&c->in, header, 5) == 5);
         min_len = 5 + 256 * header[3] + header[4];
@@ -1302,13 +1419,13 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
 
         unsigned char expected_random[32];
         int secret_id;
-        for (secret_id = 0; secret_id < ext_secret_cnt; secret_id++) {
-          sha256_hmac (ext_secret[secret_id], 16, client_hello, len, expected_random);
+        for (secret_id = 0; secret_id < ext_secrets.count; secret_id++) {
+          sha256_hmac (ext_secrets.secrets[secret_id].secret, 16, client_hello, len, expected_random);
           if (memcmp (expected_random, client_random, 28) == 0) {
             break;
           }
         }
-        if (secret_id == ext_secret_cnt) {
+        if (secret_id == ext_secrets.count) {
           vkprintf (1, "Receive request with unmatched client random\n");
           RETURN_TLS_ERROR(info);
         }
@@ -1383,7 +1500,7 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         RAND_bytes (response_buffer + pos, encrypted_size);
 
         unsigned char server_random[32];
-        sha256_hmac (ext_secret[secret_id], 16, buffer, 32 + response_size, server_random);
+        sha256_hmac (ext_secrets.secrets[secret_id].secret, 16, buffer, 32 + response_size, server_random);
         memcpy (response_buffer + 11, server_random, 32);
 
         struct raw_message *m = calloc (sizeof (struct raw_message), 1);
@@ -1431,10 +1548,10 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
       
       int ok = 0;
       int secret_id;
-      for (secret_id = 0; secret_id < 1 || secret_id < ext_secret_cnt; secret_id++) {
-        if (ext_secret_cnt > 0) {
+      for (secret_id = 0; secret_id < 1 || secret_id < ext_secrets.count; secret_id++) {
+        if (ext_secrets.count > 0) {
           memcpy (k, random_header + 8, 32);
-          memcpy (k + 32, ext_secret[secret_id], 16);
+          memcpy (k + 32, ext_secrets.secrets[secret_id].secret, 16);
           sha256 (k, 48, key_data.read_key);
         } else {
           memcpy (key_data.read_key, random_header + 8, 32);
@@ -1449,7 +1566,7 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
           key_data.write_iv[i] = random_header[23 - i];
         }
 
-        if (ext_secret_cnt > 0) {
+        if (ext_secrets.count > 0) {
           memcpy (k, key_data.write_key, 32);
           sha256 (k, 48, key_data.write_key);
         }
@@ -1500,7 +1617,7 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         continue;
       }
 
-      if (ext_secret_cnt > 0) {
+      if (ext_secrets.count > 0) {
         vkprintf (1, "invalid \"random\" 64-byte header, entering global skip mode\n");
         return (-1 << 28);
       }

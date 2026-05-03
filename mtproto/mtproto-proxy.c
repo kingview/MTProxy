@@ -2131,6 +2131,20 @@ void mtfront_sigusr1_handler (void) {
   }
 }
 
+void mtfront_sighup_handler (void) {
+  char err[512];
+  int new_secret_count = tcp_rpcs_reload_ext_secrets_file (err, sizeof (err));
+  if (new_secret_count < 0) {
+    kprintf ("failed to reload mtproto secrets file: %s\n", err);
+  } else {
+    secret_count = new_secret_count;
+    kprintf ("reloaded mtproto secrets, active secret count: %d\n", secret_count);
+  }
+  if (workers) {
+    kill_children (SIGHUP);
+  }
+}
+
 /*
  *
  *		MAIN
@@ -2201,6 +2215,16 @@ int f_parse_option (int val) {
     engine_set_http_fallback (&ct_http_server, &http_methods_stats);
     mtproto_front_functions.flags &= ~ENGINE_NO_PORT;
     break;
+  case 2001:
+    {
+      char err[512];
+      if (tcp_rpcs_set_ext_secrets_file (optarg, err, sizeof (err)) < 0) {
+        kprintf ("failed to load mtproto secrets file '%s': %s\n", optarg, err);
+        usage ();
+      }
+      secret_count = tcp_rpcs_get_ext_secret_count ();
+    }
+    break;
   case 'D':
     tcp_rpc_add_proxy_domain (optarg);
     domain_count++;
@@ -2233,8 +2257,10 @@ int f_parse_option (int val) {
         }
       }
       if (val == 'S') {
-	tcp_rpcs_set_ext_secret (secret);
-	secret_count++;
+	if (tcp_rpcs_set_ext_secret (secret) < 0) {
+	  usage ();
+	}
+	secret_count = tcp_rpcs_get_ext_secret_count ();
       } else {
 	memcpy (proxy_tag, secret, sizeof (proxy_tag));
 	proxy_tag_set = 1;
@@ -2250,6 +2276,7 @@ int f_parse_option (int val) {
 void mtfront_prepare_parse_options (void) {
   parse_option ("http-stats", no_argument, 0, 2000, "allow http server to answer on stats queries");
   parse_option ("mtproto-secret", required_argument, 0, 'S', "16-byte secret in hex mode");
+  parse_option ("secrets-file", required_argument, 0, 2001, "path to a plaintext file with one 16-byte hex mtproto secret per line");
   parse_option ("proxy-tag", required_argument, 0, 'P', "16-byte proxy tag in hex mode to be passed along with all forwarded queries");
   parse_option ("domain", required_argument, 0, 'D', "adds allowed domain for TLS-transport mode, disables other transports; can be specified more than once");
   parse_option ("max-special-connections", required_argument, 0, 'C', "sets maximal number of accepted client connections per worker");
@@ -2381,6 +2408,7 @@ server_functions_t mtproto_front_functions = {
 int main (int argc, char *argv[]) {
   mtproto_front_functions.allowed_signals |= SIG2INT (SIGCHLD);
   mtproto_front_functions.signal_handlers[SIGCHLD] = on_child_termination;
+  mtproto_front_functions.signal_handlers[SIGHUP] = mtfront_sighup_handler;
   mtproto_front_functions.signal_handlers[SIGUSR1] = mtfront_sigusr1_handler;
   return default_main (&mtproto_front_functions, argc, argv);
 }
