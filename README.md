@@ -60,6 +60,45 @@ Also feel free to check out other options using `mtproto-proxy --help`.
 7. Set received tag with arguments: `-P <proxy tag>`
 8. Enjoy.
 
+## FoxLink fork: secrets file and hot reload
+This fork keeps the upstream `-S <secret>` option and adds `--secrets-file`
+for nodes that need many per-user MTProto secrets without putting every secret
+in the systemd `ExecStart` line.
+
+Example:
+```bash
+cat >/etc/mtproxy/secrets.d/node-123.txt <<'EOF'
+# one 16-byte MTProto secret per line, encoded as 32 hex digits
+0123456789abcdeffedcba9876543210
+11111111111111111111111111111111
+EOF
+
+./mtproto-proxy -u nobody -p 8888 -H 443 \
+  --secrets-file /etc/mtproxy/secrets.d/node-123.txt \
+  --aes-pwd proxy-secret proxy-multi.conf -M 1
+```
+
+File rules:
+- Each non-empty, non-comment line must contain exactly one 32-hex secret.
+- Leading and trailing whitespace is ignored.
+- Lines starting with `#` are comments.
+- Secrets are normalized, deduplicated, and combined with any `-S` secrets.
+- The active registry supports up to 256 unique secrets.
+- Startup fails if the file is unreadable, malformed, or has more than 256
+  unique secrets.
+
+Hot reload:
+- Send `SIGHUP` to the running process, or use `systemctl reload` with the
+  systemd example below.
+- On reload, the configured secrets file is read again.
+- Added secrets are accepted for new connections immediately.
+- Removed secrets are rejected for new connections, and existing connections
+  using removed secrets are closed.
+- If reload fails, the previous live registry stays active.
+
+The `/stats/secrets` endpoint continues to expose per-secret statistics keyed by
+`secret_hash`, using the `sha256:<64 hex>` form.
+
 ## Random padding
 Due to some ISPs detecting MTProxy by packet sizes, random padding is
 added to packets if such mode is enabled.
@@ -84,6 +123,7 @@ After=network.target
 Type=simple
 WorkingDirectory=/opt/MTProxy
 ExecStart=/opt/MTProxy/mtproto-proxy -u nobody -p 8888 -H 443 -S <secret> -P <proxy tag> <other params>
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 
 [Install]
