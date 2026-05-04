@@ -20,16 +20,18 @@ CINCLUDE = -iquote common -iquote .
 
 LIBLIST = ${LIB}/libkdb.a
 
-PROJECTS = common jobs mtproto net crypto engine
+PROJECTS = common jobs mtproto net crypto engine tests
 
 OBJDIRS := ${OBJ} $(addprefix ${OBJ}/,${PROJECTS}) ${EXE} ${LIB}
 DEPDIRS := ${DEP} $(addprefix ${DEP}/,${PROJECTS})
 ALLDIRS := ${DEPDIRS} ${OBJDIRS}
 
 
-.PHONY:	all clean 
+.PHONY:	all clean test test-secret-registry
 
 EXELIST	:= ${EXE}/mtproto-proxy
+TEST_SECRET_REGISTRY_EXE := ${EXE}/test_mtproxy_secret_registry
+TEST_SECRET_REGISTRY_OBJECTS := ${OBJ}/tests/test_mtproxy_secret_registry.o ${OBJ}/net/mtproxy-secret-registry.o ${OBJ}/common/sha256.o
 
 
 OBJECTS	=	\
@@ -54,6 +56,7 @@ LIB_OBJS_NORMAL := \
 	${OBJ}/net/net-connections.o \
 	${OBJ}/net/net-rpc-targets.o \
 	${OBJ}/net/net-tcp-connections.o ${OBJ}/net/net-tcp-rpc-common.o ${OBJ}/net/net-tcp-rpc-client.o ${OBJ}/net/net-tcp-rpc-server.o \
+	${OBJ}/net/mtproxy-secret-registry.o \
 	${OBJ}/net/net-http-server.o \
 	${OBJ}/common/tl-parse.o ${OBJ}/common/common-stats.o \
 	${OBJ}/engine/engine.o ${OBJ}/engine/engine-signals.o \
@@ -68,12 +71,16 @@ LIB_OBJS_NORMAL := \
 LIB_OBJS := ${LIB_OBJS_NORMAL}
 
 DEPENDENCE_LIB	:=	$(subst ${OBJ}/,${DEP}/,$(patsubst %.o,%.d,${LIB_OBJS}))
+DEPENDENCE_TEST	:=	$(subst ${OBJ}/,${DEP}/,$(patsubst %.o,%.d,${TEST_SECRET_REGISTRY_OBJECTS}))
 
-DEPENDENCE_ALL		:=	${DEPENDENCE_NORM} ${DEPENDENCE_STRANGE} ${DEPENDENCE_LIB}
+DEPENDENCE_ALL		:=	${DEPENDENCE_NORM} ${DEPENDENCE_STRANGE} ${DEPENDENCE_LIB} ${DEPENDENCE_TEST}
 
 OBJECTS_ALL		:=	${OBJECTS} ${LIB_OBJS}
 
 all:	${ALLDIRS} ${EXELIST} 
+test: test-secret-registry
+test-secret-registry: ${TEST_SECRET_REGISTRY_EXE}
+	$<
 dirs: ${ALLDIRS}
 create_dirs_and_headers: ${ALLDIRS} 
 
@@ -88,10 +95,16 @@ ${OBJECTS}: ${OBJ}/%.o: %.c | create_dirs_and_headers
 ${LIB_OBJS_NORMAL}: ${OBJ}/%.o: %.c | create_dirs_and_headers
 	${CC} ${CFLAGS} -fpic ${CINCLUDE} -c -MP -MD -MF ${DEP}/$*.d -MQ ${OBJ}/$*.o -o $@ $<
 
+${OBJ}/tests/test_mtproxy_secret_registry.o: tests/test_mtproxy_secret_registry.c | create_dirs_and_headers
+	${CC} ${CFLAGS} ${CINCLUDE} -c -MP -MD -MF ${DEP}/tests/test_mtproxy_secret_registry.d -MQ $@ -o $@ $<
+
 ${EXELIST}: ${LIBLIST}
 
 ${EXE}/mtproto-proxy:	${OBJ}/mtproto/mtproto-proxy.o ${OBJ}/mtproto/mtproto-config.o ${OBJ}/net/net-tcp-rpc-ext-server.o
 	${CC} -o $@ $^ ${LIB}/libkdb.a ${LDFLAGS}
+
+${TEST_SECRET_REGISTRY_EXE}: ${TEST_SECRET_REGISTRY_OBJECTS}
+	${CC} -o $@ $^ ${LDFLAGS}
 
 ${LIB}/libkdb.a: ${LIB_OBJS}
 	rm -f $@ && ar rcs $@ $^
@@ -100,4 +113,3 @@ clean:
 	rm -rf ${OBJ} ${DEP} ${EXE} || true
 
 force-clean: clean
-

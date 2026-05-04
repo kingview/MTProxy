@@ -29,7 +29,13 @@ extern conn_type_t ct_tcp_rpc_ext_server;
 
 int tcp_rpcs_compact_parse_execute (connection_job_t c);
 
-void tcp_rpcs_set_ext_secret(unsigned char secret[16]);
+int tcp_rpcs_set_ext_secret(unsigned char secret[16]);
+int tcp_rpcs_set_ext_secrets_file(const char *path, char *err, int err_size);
+int tcp_rpcs_reload_ext_secrets_file(char *err, int err_size);
+int tcp_rpcs_get_ext_secret_count(void);
+void tcp_rpcs_track_ext_secret_connection(connection_job_t c, int secret_id);
+void tcp_rpcs_untrack_ext_secret_connection(connection_job_t c);
+int tcp_rpcs_prepare_ext_secret_json(char *buff, int buff_size);
 
 void tcp_rpc_add_proxy_domain (const char *domain);
 
