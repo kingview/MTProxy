@@ -39,7 +39,6 @@ npid_t PID;
 void init_common_PID (void) {
   if (!PID.pid) {
     int p = getpid ();
-    assert (!(p & 0xffff0000));
     PID.pid = p;
   }
   if (!PID.utime) {
@@ -84,4 +83,3 @@ int process_id_is_newer (struct process_id *a, struct process_id *b) {
   if (x && x <= 0x3fff) { return 1; }
   return 0;
 }
-
